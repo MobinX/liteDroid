@@ -2,13 +2,26 @@
 # Three-way clipboard sync: Windows <-> WSLg (wayland-0) <-> nested compositor
 # (wdroid's wayland-wdroid if its socket exists, else Weston's wayland-1).
 # Windows is polled via powershell.exe (every 2s, it's slow to spawn); wayland sides every 1s.
+#
+# Text only, by design: image offers are skipped (-t text fails on them) —
+# binary data pulled into shell variables gets corrupted and rebroadcast as
+# garbage. Windows leg is forced to UTF-8 both ways: Get-Clipboard's redirected
+# output defaults to the OEM codepage and clip.exe decodes stdin as ANSI, both
+# of which mangle non-ASCII text (and the asymmetric round-trip makes the
+# bridge re-detect its own write as a change, rebroadcasting mojibake forever).
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
-if [ -S "$XDG_RUNTIME_DIR/wayland-wdroid" ]; then
-    NESTED=wayland-wdroid
-else
-    NESTED=wayland-1
-fi
+# Re-picked every tick: the bridge may outlive (or predate) a wdroid session,
+# and a startup-only choice would leave a lock-holding bridge bound to the
+# wrong nested display.
+pick_nested() {
+    if [ -S "$XDG_RUNTIME_DIR/wayland-wdroid" ]; then
+        NESTED=wayland-wdroid
+    else
+        NESTED=wayland-1
+    fi
+}
+pick_nested
 
 # Single instance only — concurrent bridges corrupt each other's transfers
 exec 9>"$XDG_RUNTIME_DIR/weston-clip-bridge.lock"
@@ -17,9 +30,28 @@ flock -n 9 || exit 0
 PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
 CLIP=/mnt/c/Windows/System32/clip.exe
 
-read_win() { "$PS" -NoProfile -NonInteractive -Command "Get-Clipboard -Raw" 2>/dev/null | tr -d "\r"; }
-read_w0()  { WAYLAND_DISPLAY=wayland-0 wl-paste -n 2>/dev/null; }
-read_w1()  { WAYLAND_DISPLAY=$NESTED wl-paste -n 2>/dev/null; }
+# UTF-8 hand-off file for writes to Windows (Set-Clipboard reads it back with
+# an explicit UTF-8 decode; piping through clip.exe is what mangled accents).
+WINTMP=$("$PS" -NoProfile -NonInteractive -Command '$env:TEMP' 2>/dev/null | tr -d '\r')
+if [ -n "$WINTMP" ] && WSLTMP=$(wslpath -u "$WINTMP" 2>/dev/null); then
+    write_win() {
+        printf %s "$1" > "$WSLTMP/wdroid-clip.txt" &&
+        "$PS" -NoProfile -NonInteractive -Command \
+            "Set-Clipboard -Value ([IO.File]::ReadAllText('$WINTMP\\wdroid-clip.txt', [Text.Encoding]::UTF8))" 2>/dev/null
+    }
+else
+    # ASCII-safe fallback if the Windows temp dir can't be resolved
+    write_win() { printf %s "$1" | "$CLIP" 2>/dev/null; }
+fi
+
+read_win() {
+    "$PS" -NoProfile -NonInteractive -Command \
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw" 2>/dev/null | tr -d "\r"
+}
+# -t text: any text/* or UTF8_STRING offer; fails (empty) when the clipboard
+# holds only an image, so image copies are simply not propagated.
+read_w0()  { WAYLAND_DISPLAY=wayland-0 wl-paste -n -t text 2>/dev/null; }
+read_w1()  { WAYLAND_DISPLAY=$NESTED wl-paste -n -t text 2>/dev/null; }
 
 # Baseline per source, no propagation at startup — a change is only
 # a value that differs from what THAT source held last time we looked.
@@ -30,6 +62,7 @@ last_b=$(read_w1)
 tick=0
 while sleep 1; do
     tick=$((tick + 1))
+    pick_nested
     a=$(read_w0)
     b=$(read_w1)
     w=$last_w
@@ -45,9 +78,11 @@ while sleep 1; do
     fi
 
     if [ -n "$new" ]; then
-        [ "$new" != "$a" ] && printf %s "$new" | WAYLAND_DISPLAY=wayland-0 wl-copy 2>/dev/null
-        [ "$new" != "$b" ] && printf %s "$new" | WAYLAND_DISPLAY=$NESTED wl-copy 2>/dev/null
-        [ "$new" != "$w" ] && printf %s "$new" | "$CLIP" 2>/dev/null
+        # 9>&- : wl-copy daemonizes to serve the selection and must not inherit
+        # the lock fd, or a dead bridge's leftover wl-copy blocks restarts
+        [ "$new" != "$a" ] && printf %s "$new" | WAYLAND_DISPLAY=wayland-0 wl-copy 2>/dev/null 9>&-
+        [ "$new" != "$b" ] && printf %s "$new" | WAYLAND_DISPLAY=$NESTED wl-copy 2>/dev/null 9>&-
+        [ "$new" != "$w" ] && write_win "$new"
         last_w=$new
         last_a=$new
         last_b=$new
