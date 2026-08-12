@@ -4,7 +4,7 @@ use smithay::{
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
     input::{keyboard::XkbConfig, Seat, SeatState},
     reexports::{
-        calloop::{generic::Generic, EventLoop, Interest, LoopSignal, Mode, PostAction},
+        calloop::{channel, generic::Generic, EventLoop, Interest, LoopSignal, Mode, PostAction},
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
             protocol::wl_surface::WlSurface,
@@ -15,7 +15,13 @@ use smithay::{
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
-        selection::{data_device::DataDeviceState, wlr_data_control::DataControlState},
+        selection::{
+            data_device::{
+                request_data_device_client_selection, set_data_device_selection,
+                DataDeviceState, SelectionRequestError,
+            },
+            wlr_data_control::DataControlState,
+        },
         shell::xdg::XdgShellState,
         shm::ShmState,
         socket::ListeningSocketSource,
@@ -26,6 +32,16 @@ use smithay::utils::Rectangle;
 use smithay_egui::EguiState;
 
 use crate::{cli::Cli, session::SessionManager, CalloopData};
+
+/// Text mime types bridged between the host and nested clipboards, most
+/// specific first. Everything else (images, custom formats) stays nested-only.
+pub const TEXT_MIMES: &[&str] = &[
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "STRING",
+    "TEXT",
+];
 
 pub struct Wdroid {
     pub start_time: std::time::Instant,
@@ -52,6 +68,19 @@ pub struct Wdroid {
     pub session: SessionManager,
     pub egui: EguiState,
     pub debug_maximize_after: Option<std::time::Duration>,
+
+    /// Host (wayland-0) clipboard, reached through our own window's connection
+    /// and focus — the sanctioned path, unlike wl-clipboard's phantom-window
+    /// fallback that steals focus under WSLg RAIL. None on non-Wayland hosts.
+    pub host_clipboard: Option<smithay_clipboard::Clipboard>,
+    /// Last text known to both sides; suppresses echo when the same value
+    /// bounces back through the other clipboard.
+    pub nested_clip_text: Option<String>,
+    /// Reader threads deliver nested-selection text here (see new_selection).
+    pub clip_tx: channel::Sender<String>,
+    /// new_selection fires before smithay stores the new selection on the
+    /// seat, so the actual read is deferred one loop iteration through this.
+    pub clip_read_tx: channel::Sender<()>,
 }
 
 impl Wdroid {
@@ -95,6 +124,26 @@ impl Wdroid {
         let session = SessionManager::new(cli, socket_name.clone());
         let egui = EguiState::new(Rectangle::from_size(cli.size.to_logical(1)));
 
+        let (clip_tx, clip_rx) = channel::channel::<String>();
+        event_loop
+            .handle()
+            .insert_source(clip_rx, |event, _, data| {
+                if let channel::Event::Msg(text) = event {
+                    data.state.push_nested_text_to_host(text);
+                }
+            })
+            .expect("failed to init the clipboard channel");
+
+        let (clip_read_tx, clip_read_rx) = channel::channel::<()>();
+        event_loop
+            .handle()
+            .insert_source(clip_read_rx, |event, _, data| {
+                if let channel::Event::Msg(()) = event {
+                    data.state.read_nested_selection();
+                }
+            })
+            .expect("failed to init the clipboard read channel");
+
         Self {
             start_time,
             display_handle: dh,
@@ -117,6 +166,87 @@ impl Wdroid {
             session,
             egui,
             debug_maximize_after: cli.debug_maximize_after.map(std::time::Duration::from_secs),
+
+            host_clipboard: None,
+            nested_clip_text: None,
+            clip_tx,
+            clip_read_tx,
+        }
+    }
+
+    /// Read the freshly-set nested clipboard selection and hand the text to
+    /// push_nested_text_to_host. Runs one loop iteration after new_selection
+    /// (which fires before smithay stores the selection on the seat). The pipe
+    /// is drained on a thread — the source client needs the event loop alive
+    /// to service the transfer.
+    fn read_nested_selection(&mut self) {
+        for mime in TEXT_MIMES {
+            let (reader, writer) = match std::io::pipe() {
+                Ok(pipe) => pipe,
+                Err(err) => {
+                    tracing::warn!("clipboard pipe failed: {err}");
+                    return;
+                }
+            };
+            match request_data_device_client_selection(&self.seat, mime.to_string(), writer.into()) {
+                Ok(()) => {
+                    let tx = self.clip_tx.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut buf = Vec::new();
+                        // 1 MiB cap: clipboard text, not a file transfer.
+                        if reader.take(1024 * 1024).read_to_end(&mut buf).is_ok() && !buf.is_empty()
+                        {
+                            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                        }
+                    });
+                    return;
+                }
+                Err(SelectionRequestError::InvalidMimetype) => continue,
+                Err(err) => {
+                    tracing::debug!("nested selection read skipped: {err}");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A nested client's selection has been read out: mirror it to the host
+    /// clipboard (WSLg forwards wayland-0 on to Windows by itself).
+    fn push_nested_text_to_host(&mut self, text: String) {
+        if self.nested_clip_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.nested_clip_text = Some(text.clone());
+        if let Some(clipboard) = &self.host_clipboard {
+            clipboard.store(text);
+        }
+    }
+
+    /// The host window gained focus: adopt the host clipboard as the nested
+    /// selection so Android sees what was copied outside. Focus-in is the one
+    /// moment we both may read the host selection and know it could have
+    /// changed behind our back.
+    pub fn sync_host_clipboard_to_nested(&mut self) {
+        let Some(clipboard) = &self.host_clipboard else {
+            return;
+        };
+        match clipboard.load() {
+            Ok(text) if !text.is_empty() => {
+                if self.nested_clip_text.as_deref() == Some(text.as_str()) {
+                    return;
+                }
+                self.nested_clip_text = Some(text.clone());
+                set_data_device_selection(
+                    &self.display_handle,
+                    &self.seat,
+                    TEXT_MIMES.iter().map(|m| m.to_string()).collect(),
+                    text,
+                );
+            }
+            // Empty, non-text or unset selection: keep whatever the nested side has.
+            Ok(_) => {}
+            Err(err) => tracing::debug!("host clipboard read failed: {err}"),
         }
     }
 

@@ -16,6 +16,7 @@ use smithay::{
         calloop::EventLoop,
         winit::{
             dpi::PhysicalSize,
+            raw_window_handle::{HasDisplayHandle, RawDisplayHandle},
             window::{WindowAttributes, WindowButtons},
         },
     },
@@ -44,6 +45,19 @@ pub fn init_winit(
     let (mut backend, winit) = winit::init_from_attributes::<GlowRenderer>(attributes)?;
 
     state.window_size = backend.window_size();
+
+    // Host clipboard through our own window's connection and focus serials —
+    // no phantom wl-clipboard toplevels (which steal focus under WSLg RAIL).
+    if let Ok(handle) = backend.window().display_handle() {
+        if let RawDisplayHandle::Wayland(wayland) = handle.as_raw() {
+            // Safety: the winit window, and with it the wl_display, outlives
+            // the state (`data` drops before the event loop owning the window).
+            state.host_clipboard =
+                Some(unsafe { smithay_clipboard::Clipboard::new(wayland.display.as_ptr()) });
+        } else {
+            tracing::info!("host is not Wayland — clipboard sync disabled");
+        }
+    }
 
     // The one mode clients ever see — identical to the xdg configure size.
     // The real window may differ (WSLg ignores non-resizable hints and lets
@@ -81,6 +95,9 @@ pub fn init_winit(
                 state.window_size = new_size;
             }
             WinitEvent::Input(event) => state.process_input_event(event),
+            // The one moment the host clipboard may have changed behind our
+            // back and we're entitled to read it.
+            WinitEvent::Focus(true) => state.sync_host_clipboard_to_nested(),
             WinitEvent::Redraw => {
                 if let Some(after) = state.debug_maximize_after {
                     if state.start_time.elapsed() >= after {

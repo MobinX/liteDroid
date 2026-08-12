@@ -8,10 +8,11 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
-    set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+    set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
+    ServerDndGrabHandler,
 };
 use smithay::wayland::selection::wlr_data_control::{DataControlHandler, DataControlState};
-use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::{delegate_data_control, delegate_data_device, delegate_output, delegate_seat};
 
 impl SeatHandler for Wdroid {
@@ -37,7 +38,50 @@ impl SeatHandler for Wdroid {
 delegate_seat!(Wdroid);
 
 impl SelectionHandler for Wdroid {
-    type SelectionUserData = ();
+    /// The text of a host-provided (compositor-side) selection.
+    type SelectionUserData = String;
+
+    /// A nested client copied something (Android via waydroid's clipboard
+    /// helper, or the clip bridge's wl-copy): mirror it to the host clipboard.
+    /// The seat still holds the previous selection while this runs, so the
+    /// actual read is deferred one loop iteration (see read_nested_selection).
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if ty != SelectionTarget::Clipboard || self.host_clipboard.is_none() {
+            return;
+        }
+        let Some(source) = source else {
+            // Selection unset; leave the host clipboard alone.
+            return;
+        };
+        let offered = source.mime_types();
+        if crate::state::TEXT_MIMES.iter().any(|m| offered.iter().any(|o| o == *m)) {
+            let _ = self.clip_read_tx.send(());
+        }
+    }
+
+    /// A nested client pastes the host-provided selection.
+    fn send_selection(
+        &mut self,
+        _ty: SelectionTarget,
+        mime_type: String,
+        fd: std::os::fd::OwnedFd,
+        _seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        if !crate::state::TEXT_MIMES.contains(&mime_type.as_str()) {
+            return;
+        }
+        let text = user_data.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+        });
+    }
 }
 
 impl DataDeviceHandler for Wdroid {
