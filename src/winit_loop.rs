@@ -36,11 +36,9 @@ pub fn init_winit(
 
     let attributes = WindowAttributes::default()
         .with_title("wdroid")
-        .with_inner_size(PhysicalSize::new(size.w as u32, size.h as u32))
-        .with_min_inner_size(PhysicalSize::new(size.w as u32, size.h as u32))
-        .with_max_inner_size(PhysicalSize::new(size.w as u32, size.h as u32))
-        .with_resizable(false)
-        .with_enabled_buttons(WindowButtons::CLOSE | WindowButtons::MINIMIZE);
+        .with_inner_size(PhysicalSize::new((size.w+crate::ui::SIDEBAR_WIDTH) as u32,size.h as u32))
+        .with_resizable(true)
+        .with_enabled_buttons(WindowButtons::CLOSE | WindowButtons::MINIMIZE | WindowButtons::MAXIMIZE);
 
     let (mut backend, winit) = winit::init_from_attributes::<GlowRenderer>(attributes)?;
 
@@ -82,17 +80,19 @@ pub fn init_winit(
 
     state.space.map_output(&output, (0, 0));
 
+    let mut resize_pending: Option<std::time::Instant> = None;
+    let mut rotate_pending: Option<(i32,i32,std::time::Instant)> = None;
+    let mut rotation_guard: Option<std::time::Instant> = None;
     event_loop.handle().insert_source(winit, move |event, _, data| {
         let display = &mut data.display_handle;
         let state = &mut data.state;
 
         match event {
             WinitEvent::Resized { size: new_size, .. } => {
-                // The Android output never changes; the view scales instead.
-                if new_size != state.window_size {
-                    tracing::info!("window resized to {new_size:?}; scaling the fixed-size view");
+                state.window_size=new_size;
+                if !rotation_guard.is_some_and(|t| t.elapsed()<Duration::from_secs(2)) {
+                    resize_pending=Some(std::time::Instant::now());
                 }
-                state.window_size = new_size;
             }
             WinitEvent::Input(event) => state.process_input_event(event),
             // The one moment the host clipboard may have changed behind our
@@ -109,6 +109,46 @@ pub fn init_winit(
 
                 let window_size = backend.window_size();
                 state.window_size = window_size;
+                if state.sidebar_rotate {
+                    state.sidebar_rotate=false;
+                    backend.window().set_maximized(false);
+                    rotate_pending=Some((state.fixed_size.h+crate::ui::SIDEBAR_WIDTH,state.fixed_size.w,std::time::Instant::now()));
+                }
+                if let Some((w,h,t))=rotate_pending {
+                    if t.elapsed()>=Duration::from_millis(300) {
+                        let _=backend.window().request_inner_size(PhysicalSize::new(w as u32,h as u32));
+                        // Configure Android even if the compositor delays or ignores the resize.
+                        let sz=Size::from((w-crate::ui::SIDEBAR_WIDTH,h));
+                        state.fixed_size=sz;
+                        let mode=Mode {size:sz,refresh:60_000};
+                        output.change_current_state(Some(mode),None,None,None);
+                        output.set_preferred(mode);
+                        state.configure_android_size();
+                        resize_pending=None;
+                        rotation_guard=Some(std::time::Instant::now());
+                        rotate_pending=None;
+                        let _=display.flush_clients();
+                        backend.window().request_redraw();
+                        tracing::info!("rotation configured Android to {sz:?}");
+                    }
+                }
+                if state.sidebar_maximize {
+                    state.sidebar_maximize=false;
+                    backend.window().set_maximized(!backend.window().is_maximized());
+                }
+                if resize_pending.is_some_and(|t| t.elapsed()>=Duration::from_millis(400)) {
+                    resize_pending=None;
+                    let sz=Size::from((window_size.w-crate::ui::SIDEBAR_WIDTH,window_size.h));
+                    if sz.w>=160 && sz.h>=160 && sz.w<=4096 && sz.h<=4096 && sz!=state.fixed_size {
+                        state.fixed_size=sz;
+                        let mode=Mode {size:sz,refresh:60_000};
+                        output.change_current_state(Some(mode),None,None,None);
+                        output.set_preferred(mode);
+                        state.configure_android_size();
+                        let _=display.flush_clients();
+                        backend.window().request_redraw();
+                    }
+                }
                 let full = Rectangle::from_size(window_size);
                 let (view_scale, view_offset) = state.view_transform();
 
@@ -118,7 +158,10 @@ pub fn init_winit(
                 let egui_element: Option<TextureRenderElement<GlesTexture>> = state
                     .egui
                     .render(
-                        |ctx| crate::ui::overlay(ctx, &status, has_client),
+                        |ctx| {
+                    crate::ui::overlay(ctx,&status,has_client);
+                    crate::ui::sidebar(ctx,window_size.w as f32);
+                },
                         backend.renderer(),
                         Rectangle::from_size(window_size.to_logical(1)),
                         1.0,

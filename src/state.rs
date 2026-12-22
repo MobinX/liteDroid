@@ -51,6 +51,9 @@ pub struct Wdroid {
     pub space: Space<Window>,
     pub loop_signal: LoopSignal,
     pub fixed_size: Size<i32, Physical>,
+    pub sidebar_row: Option<usize>,
+    pub sidebar_rotate: bool,
+    pub sidebar_maximize: bool,
     /// Actual host window size — may differ from fixed_size (WSLg can maximize
     /// us regardless of hints); the view is scaled, the output never changes.
     pub window_size: Size<i32, Physical>,
@@ -152,6 +155,9 @@ impl Wdroid {
             loop_signal,
             socket_name,
             fixed_size: cli.size,
+            sidebar_row: None,
+            sidebar_rotate: false,
+            sidebar_maximize: false,
             window_size: cli.size,
 
             compositor_state,
@@ -259,7 +265,8 @@ impl Wdroid {
     /// window: (scale, centered offset in window physical px). Identity when
     /// the window has its normal size.
     pub fn view_transform(&self) -> (f64, Point<f64, Physical>) {
-        let win = self.window_size.to_f64();
+        let mut win = self.window_size.to_f64();
+        win.w = (win.w - crate::ui::SIDEBAR_WIDTH as f64).max(1.0);
         let out = self.fixed_size.to_f64();
         let scale = (win.w / out.w).min(win.h / out.h);
         let offset = Point::from(((win.w - out.w * scale) / 2.0, (win.h - out.h * scale) / 2.0));

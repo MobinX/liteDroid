@@ -18,6 +18,16 @@ use smithay::{
 use crate::Wdroid;
 
 impl Wdroid {
+    pub(crate) fn configure_android_size(&mut self) {
+        let size=self.fixed_size_logical();
+        for window in self.space.elements() {
+            if let Some(surface)=window.toplevel() {
+                surface.with_pending_state(|state| {state.size=Some(size);});
+                surface.send_pending_configure();
+            }
+        }
+    }
+
     /// The single geometry policy: every toplevel is maximized+activated at the
     /// fixed size, always. The ATV image's hwcomposer SIGABRT-loops on any
     /// geometry disagreement, so no other configure is ever sent.

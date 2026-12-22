@@ -33,6 +33,10 @@ impl Wdroid {
                 // Raw window coords → Android coords through the inverse of the
                 // aspect-fit view transform (identity at normal window size).
                 let raw = event.position();
+                self.sidebar_row=crate::ui::row_at(raw.x,raw.y,self.window_size.w);
+                if raw.x >= (self.window_size.w-crate::ui::SIDEBAR_WIDTH) as f64 {
+                    self.sidebar_row=Some(self.sidebar_row.unwrap_or(usize::MAX)); return;
+                }
                 let (view_scale, view_offset) = self.view_transform();
                 let pos: smithay::utils::Point<f64, smithay::utils::Logical> = (
                     ((raw.x - view_offset.x) / view_scale)
@@ -70,6 +74,10 @@ impl Wdroid {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
                 let button_state = event.state();
+                if let Some(row)=self.sidebar_row {
+                    if button_state==ButtonState::Pressed && button==0x110 {self.sidebar_action(row);}
+                    return;
+                }
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
                     if let Some((window, _loc)) = self
@@ -135,6 +143,85 @@ impl Wdroid {
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
+            _ => {}
+        }
+    }
+}
+
+impl Wdroid {
+    fn send_wayland_key(&mut self, evdev_code: u32) {
+        self.send_wayland_keys(&[evdev_code]);
+    }
+
+    fn send_wayland_keys(&mut self, evdev_codes: &[u32]) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.current_focus().is_none() {
+            let surface = self
+                .space
+                .elements()
+                .next()
+                .and_then(|window| window.toplevel().map(|t| t.wl_surface().clone()));
+            if let Some(surface) = surface {
+                let serial = SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(self, Some(surface), serial);
+            }
+        }
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u32)
+            .unwrap_or(0);
+        // Wayland/XKB keycodes are Linux evdev codes offset by 8.
+        for &code in evdev_codes {
+            let serial = SERIAL_COUNTER.next_serial();
+            keyboard.input::<(), _>(
+                self,
+                smithay::input::keyboard::Keycode::new(code + 8),
+                smithay::backend::input::KeyState::Pressed,
+                serial,
+                time,
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+        for &code in evdev_codes.iter().rev() {
+            let serial = SERIAL_COUNTER.next_serial();
+            keyboard.input::<(), _>(
+                self,
+                smithay::input::keyboard::Keycode::new(code + 8),
+                smithay::backend::input::KeyState::Released,
+                serial,
+                time,
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+    }
+
+    fn sidebar_action(&mut self, row: usize) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SLEEPING: AtomicBool = AtomicBool::new(false);
+        match row {
+            0 => {
+                let sleeping = SLEEPING.load(Ordering::Relaxed);
+                SLEEPING.store(!sleeping, Ordering::Relaxed);
+                // Toggle between KEY_SLEEP (142) and KEY_WAKEUP (143).
+                self.send_wayland_key(if sleeping { 143 } else { 142 });
+            }
+            1 => self.send_wayland_key(115), // KEY_VOLUMEUP
+            2 => self.send_wayland_key(114), // KEY_VOLUMEDOWN
+            3 => {
+                if let Some(home) = std::env::var_os("HOME") {
+                    let helper = std::path::PathBuf::from(home).join(".local/bin/wdroid-control");
+                    if let Err(err) = std::process::Command::new(helper).arg("capture").spawn() {
+                        tracing::warn!("sidebar capture failed: {err}");
+                    }
+                }
+            }
+            4 => self.sidebar_rotate = true,
+            5 => self.send_wayland_key(158), // KEY_BACK
+            6 => self.send_wayland_key(172), // KEY_HOMEPAGE
+            7 => self.send_wayland_keys(&[125, 15]), // KEY_LEFTMETA + KEY_TAB (persistent Recents/Overview)
+            8 => self.sidebar_maximize = true,
             _ => {}
         }
     }
