@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "nanodroid"]
+default-members = ["."]
+
 [package]
 name = "wdroid"
 version = "0.1.0"

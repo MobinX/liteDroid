@@ -1,0 +1,10 @@
+[package]
+name = "nanodroid"
+version = "0.1.0"
+edition = "2024"
+description = "NanoDroid — Lightweight Waydroid Manager built with GPUI"
+license = "MIT"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
